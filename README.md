@@ -288,7 +288,7 @@ fps_boost_ctl-v<版本>-<YYMMDD>.zip
 
 在 KernelSU / Magisk 管理器中删除模块并重启即可。
 
-以下文件不会随模块自动删除，可按需手动清理：
+重启时管理器会执行模块的 `uninstall.sh`，自动删除以下配置、状态和日志文件。想保留自己的配置，请在卸载前先备份：
 
 ```text
 /data/adb/fps_boost_ctl.conf

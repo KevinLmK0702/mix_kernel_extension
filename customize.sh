@@ -20,7 +20,7 @@ fi
 # 保证脚本可执行（不依赖安装器的默认权限）
 if command -v set_perm_recursive >/dev/null 2>&1; then
     set_perm_recursive "$MODPATH" 0 0 0755 0644
-    for f in service.sh bin/fps_boost_d.sh bin/lib/common.sh; do
+    for f in service.sh uninstall.sh bin/fps_boost_d.sh bin/lib/common.sh; do
         [ -f "$MODPATH/$f" ] && command -v set_perm >/dev/null 2>&1 && set_perm "$MODPATH/$f" 0 0 0755
     done
 else
