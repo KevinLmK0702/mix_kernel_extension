@@ -28,7 +28,9 @@ fb_log() {
     fi
 }
 
-fb_wb() { [ -n "$2" ] && echo "$2" > "$FB_PROC/$1" 2>/dev/null; }      # 写内核节点
+# 写内核节点。节点不存在（旧内核没有 floor_pct 等新节点）时静默跳过：
+# 否则 shell 先报 "can't create" 再处理 2>/dev/null，错误会刷进守护日志
+fb_wb() { [ -n "$2" ] && [ -e "$FB_PROC/$1" ] && echo "$2" > "$FB_PROC/$1" 2>/dev/null; }
 fb_knob() { cat "$FB_PROC/$1" 2>/dev/null | tr -d ' \r\n'; }           # 读内核节点
 fb_mtime() { stat -c %Y "$1" 2>/dev/null || echo 0; }                  # 文件 mtime
 fb_policies() { ls -d /sys/devices/system/cpu/cpufreq/policy* 2>/dev/null; }
@@ -87,24 +89,31 @@ fb_apply_profile() {   # $1..$5 = target margin pct hold rtg；$6 = 命中的键
 
 # ------------------------------------------------------------ 模式预设
 # 优先级：模式预设 < opts.conf < profile 行
+#
+# 内核里两档提频是分开的：
+#   boost_pct = walt governor 的提频目标（hispeed / rtg_boost），每次掉帧都用
+#   floor_pct = cpufreq 最低频地板，只在实测帧率 < 目标 85% 时、且只在 RTG
+#               活跃的 cluster 上才启用（严重掉帧的升级档）
+# 旧版 boost_pct 同时决定地板，所以模式里的「强度」要同时给出两个值。
 fb_apply_mode() {
-    local m="$1" pct hold graded rtg
+    local m="$1" pct hold graded rtg floor
     case "$m" in
-        powersave)   pct=45;  hold=150; graded=0; rtg=1 ;;
-        performance) pct=80;  hold=400; graded=1; rtg=2 ;;
-        fast)        pct=100; hold=600; graded=1; rtg=2 ;;
-        *)           pct=60;  hold=250; graded=1; rtg=2; m=balance ;;
+        powersave)   pct=45;  floor=60;  hold=150; graded=0; rtg=1 ;;
+        performance) pct=80;  floor=90;  hold=400; graded=1; rtg=2 ;;
+        fast)        pct=100; floor=100; hold=600; graded=1; rtg=2 ;;
+        *)           pct=60;  floor=80;  hold=250; graded=1; rtg=2; m=balance ;;
     esac
     fb_wb boost_pct "$pct"
+    fb_wb floor_pct "$floor"
     fb_wb hold_ms   "$hold"
     fb_wb graded    "$graded"
     fb_wb rtg_mode  "$rtg"
     FB_CUR_MODE="$m"
-    fb_log "mode=$m pct=$pct hold=$hold graded=$graded rtg_mode=$rtg"
+    fb_log "mode=$m pct=$pct floor_pct=$floor hold=$hold graded=$graded rtg_mode=$rtg"
 }
 
 # ---------------------------------------------------------- 全局选项
-# 可用键: rtg_id rtg_mode floor_en graded ged_target sample_ms
+# 可用键: rtg_id rtg_mode floor_en floor_pct graded ged_target sample_ms
 #         target_fps margin_fps boost_pct hold_ms enable
 #         only_listed <0|1>  governor <walt|keep>  rtg_boost_freq <kHz|max>
 #         rtg_pid <pid|0>  rtg_pid_auto <0|1>
@@ -164,7 +173,7 @@ fb_apply_opts() {
         case "$k" in ''|\#*) continue ;; esac
         case "$k" in
             enable|target_fps|margin_fps|boost_pct|hold_ms|sample_ms|\
-            rtg_id|rtg_mode|floor_en|graded|ged_target)
+            rtg_id|rtg_mode|floor_en|floor_pct|graded|ged_target)
                             fb_wb "$k" "$v" ;;
         esac
     done < "$FB_OPTS"
@@ -237,14 +246,20 @@ fb_merge_configs() {
         done < "$MODDIR/conf/opts.conf"
     fi
     grep -q "^[[:space:]]*\*" "$FB_CONF" 2>/dev/null || {
-        printf '# merged: default line added by fps_boost_ctl\n* 60 1 - - 1\n' >> "$FB_CONF"
+        printf '# merged: default line added by fps_boost_ctl\n* 60 3 - - 1\n' >> "$FB_CONF"
         fb_log "merge profiles: +default line"
     }
     # 旧版出厂默认行 → 新默认行；用户改过任何字符的行不动
-    if grep -qx "[[:space:]]*\* 60 1 60 250[[:space:]]*" "$FB_CONF" 2>/dev/null; then
-        sed -i 's/^[[:space:]]*\* 60 1 60 250[[:space:]]*$/* 60 1 - - 1/' "$FB_CONF"
-        fb_log "merge profiles: default line -> * 60 1 - - 1"
-    fi
+    #   * 60 1 60 250  (≤ v2.0)
+    #   * 60 1 - - 1   (≤ v2.1)：内核按 EMA 判掉帧，60fps 下 1 帧裕量比 EMA 抖动还小，
+    #                   容易误触发；内核默认已改为 3，这里跟着改
+    # 不用 \| 交替：toybox / busybox 的基本正则不一定支持，逐个旧值匹配
+    local old
+    for old in '60 250' '- - 1'; do
+        grep -qx "[[:space:]]*\* 60 1 $old[[:space:]]*" "$FB_CONF" 2>/dev/null || continue
+        sed -i "s/^[[:space:]]*\* 60 1 $old[[:space:]]*\$/* 60 3 - - 1/" "$FB_CONF"
+        fb_log "merge profiles: default line '* 60 1 $old' -> * 60 3 - - 1"
+    done
 }
 
 # ------------------------------------------------- 前台渲染进程识别
@@ -290,11 +305,35 @@ fb_foreground_pkg() {
 # 内核的 rtg_pid 是给「GED 不上报渲染 pid」的场景用的：内核只用它来挂 WALT 关联
 # 线程组，真正抬频与否由 walt governor 的 rtg_boost_freq + 组负载决定。
 #
+# 内核的两种挂组方式：
+#   rtg_pid = 0  → 用 GED 上报的进程，内核自己挑 WALT demand 最高的 3 个线程挂组，
+#                  每 1s 重选一次（RenderThread / 游戏渲染线程会被自动选中）
+#   rtg_pid ≠ 0  → 当作「线程 id」，只挂这一个线程，不再重选
+# 所以兜底写主进程 pid 只会把主线程挂进组（主线程往往不是渲染负载），这里改为
+# 在该进程的线程里找渲染线程的 tid。
+#
 # 规则：
-#   - opts 里显式写了 rtg_pid 且非 0 → 手动值优先（不自动覆盖）
+#   - opts 里显式写了 rtg_pid 且非 0 → 手动值优先（不自动覆盖；应填渲染线程 tid）
 #   - 否则 rtg_pid_auto=1 时：内核自己在跟踪（status 的 pid 非 0）就交回给内核
-#     （写 0，让它继续用 GED 的 pid）；内核没在跟踪才用包名反查主进程 pid 填上
+#     （写 0，让它自己挑线程）；内核没在跟踪才用包名反查渲染线程 tid 填上
 FB_RTGPID_EVERY=5          # 包名反查 /proc 的最小间隔（秒，兜底时才用）
+
+# 渲染线程名，按优先级：Unity 的 GPU 提交线程 / UE 的 RHI 与游戏线程 / HWUI
+FB_RENDER_COMMS="UnityGfxDeviceW RHIThread GameThread UnityMain RenderThread"
+
+# 在进程 $1 的线程里找渲染线程 tid；都找不到就回退成主进程 pid 本身
+fb_render_tid() {
+    local pid="$1" want t c
+    for want in $FB_RENDER_COMMS; do
+        for t in /proc/"$pid"/task/[0-9]*; do
+            # 先判可读：线程可能刚退出，glob 也可能没匹配到（字面量路径）
+            [ -r "$t/comm" ] || continue
+            read -r c < "$t/comm" || continue
+            [ "$c" = "$want" ] && { echo "${t##*/}"; return 0; }
+        done
+    done
+    echo "$pid"
+}
 
 # 用 /proc 扫出包名对应的主进程 pid（cmdline 首段精确匹配，排除 :remote 等）
 fb_pkg_main_pid() {
@@ -312,7 +351,7 @@ fb_pkg_main_pid() {
 }
 
 fb_sync_rtg_pid() {
-    local kpid cur p now
+    local kpid cur p t now
 
     # 手动值优先
     if [ -n "${FB_RTGPID_WANT:-}" ] && [ "$FB_RTGPID_WANT" != "0" ]; then
@@ -336,9 +375,15 @@ fb_sync_rtg_pid() {
     FB_LAST_RTGPID=$now
     p=$(fb_pkg_main_pid "$FB_PKG") || return 0
     [ -n "$p" ] || return 0
-    [ "$(fb_knob rtg_pid)" = "$p" ] || {
-        fb_wb rtg_pid "$p"
-        fb_log "rtg_pid auto -> $p ($FB_PKG)"
+    t=$(fb_render_tid "$p")
+    [ -n "$t" ] || return 0
+    [ "$(fb_knob rtg_pid)" = "$t" ] || {
+        fb_wb rtg_pid "$t"
+        if [ "$t" = "$p" ]; then
+            fb_log "rtg_pid auto -> $t ($FB_PKG 主线程；没找到渲染线程)"
+        else
+            fb_log "rtg_pid auto -> $t ($FB_PKG 渲染线程 $(cat /proc/"$p"/task/"$t"/comm 2>/dev/null))"
+        fi
     }
 }
 
@@ -360,8 +405,10 @@ fb_watch() {
 # fb_status_show），所以 IFS=: 切一刀就够，值前那个空格用 ${val# } 去掉。
 # 这里用 shell 内建 read 一次读完再 case 匹配，不额外 fork（每秒都要跑）。
 fb_status_scan() {
-    local key val m mins="" hs rtg
+    local key val m mins="" floors="" fl hs rtg
 
+    FB_S_FLOORPCT=""
+    FB_S_FLOORS=""
     FB_S_BOOSTING=""
     FB_S_PCT=""
     FB_S_FPS=""
@@ -385,10 +432,15 @@ fb_status_scan() {
             boost_events*) FB_S_EV=${val# } ;;
             capped_event*) FB_S_CAPPED=${val# } ;;
             foreign_evt*)  FB_S_FOREIGN=${val# } ;;
+            floor_pct*)    FB_S_FLOORPCT=${val# } ;;
             policy[0-9]*)
-                # "min=<生效最低频> max=… user_min=…"：取最短前缀，命中的是第一个 min=
+                # "min=<生效最低频> max=… user_min=… floor=<本模块地板> base=…"
+                # 取最短前缀，命中的是第一个 min=；floor=0 = 这个 cluster 没被抬地板
                 m=${val#*min=}
-                mins="$mins${m%% *}/" ;;
+                mins="$mins${m%% *}/"
+                case "$val" in
+                    *floor=*) fl=${val#*floor=}; floors="$floors${fl%% *}/" ;;
+                esac ;;
             walt_boost*)   # "hispeed_pct=60 rtg_pct=60"（0/0 = 用内核每簇默认）
                 FB_S_WALTPCT=${val#*hispeed_pct=}
                 FB_S_WALTPCT=${FB_S_WALTPCT%% *} ;;
@@ -404,6 +456,7 @@ fb_status_scan() {
     done < "$FB_PROC/status"
 
     FB_S_MINS=${mins%/}
+    FB_S_FLOORS=${floors%/}
     FB_S_WALTHS=${FB_S_WALTHS%,}
     FB_S_WALTRTG=${FB_S_WALTRTG%,}
     return 0
@@ -422,8 +475,15 @@ fb_walt_coupling() {
 
     [ -n "${FB_S_WALTHS:-}" ] && s="$s hs=${FB_S_WALTHS}"
     [ -n "${FB_S_WALTRTG:-}" ] && s="$s rtg=${FB_S_WALTRTG}"
+    # 地板是升级档：只有严重掉帧（< 目标 85%）且 RTG 活跃的 cluster 才会非 0
+    case "${FB_S_FLOORS:-}" in
+        '') ;;
+        *[1-9]*) s="$s 地板=${FB_S_FLOORS}（${FB_S_FLOORPCT:-?}%）" ;;
+        *) s="$s 地板=未启用" ;;
+    esac
+    # 内核只在 boosting 期间接管早判，空闲时还给 governor
     case "${FB_S_ED:-}" in
-        0) s="$s ED=关（本模块接管）" ;;
+        0) s="$s ED=关（提频中由本模块接管）" ;;
         1) s="$s ED=开" ;;
     esac
     case "${FB_S_EDHITS:-}" in

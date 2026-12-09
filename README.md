@@ -2,15 +2,16 @@
 
 面向 MT6833（evergo / everpal）的**帧感知提频**用户态控制模块，配合内核态 `fps_boost` 驱动使用。
 
-模块根据内核正在跟踪的**渲染进程**识别当前应用，套用该应用自己的目标帧率、掉帧裕量和提频强度；检测到掉帧时提升 CPU 最低频，并可视需要把渲染进程挂入 WALT 的 RTG。附带自适应深浅色 WebUI，可在 KernelSU / Magisk 管理器中直接配置。
+模块根据内核正在跟踪的**渲染进程**识别当前应用，套用该应用自己的目标帧率、掉帧裕量和提频强度；检测到掉帧时把 WALT governor 的提频目标抬到 `boost_pct`，严重掉帧时再抬高 CPU 最低频，并把渲染进程最忙的线程挂入 WALT 的 RTG。附带自适应深浅色 WebUI，可在 KernelSU / Magisk 管理器中直接配置。
 
 ## 功能概览
 
 - **按渲染进程匹配**：读取 `/proc/fps_boost/pid`，通过 `/proc/<pid>/cmdline` 得到包名，比简单的“前台应用”判断更准确；横屏、分屏和 SurfaceFlinger 中转场景下不易误判。
 - **每应用参数**：不同游戏可以分别设置目标帧率、掉帧裕量、提频百分比、保持时间和 RTG id。
 - **帧率档位**：`target_fps` 支持 `60,90,120` 或 `60/90/120` 形式的档位列表，内核按实测帧率匹配当前档位。
-- **掉帧才提频**：未掉帧时不主动抬高频率；掉帧后至少保持 `hold_ms`，避免频率来回抖动。
-- **WALT / RTG 联动**：可将渲染进程加入 WALT 关联线程组，并按 `boost_pct` 接管 `hispeed_freq` / `rtg_boost_freq`。
+- **掉帧才提频**：未掉帧时不主动抬高频率；不再掉帧后继续保持 `hold_ms` 再释放，避免频率来回抖动。锁帧（如 60fps）的游戏也能正常退出提频。
+- **两档提频**：轻度掉帧只抬 WALT governor 的提频目标（`boost_pct`，按 CPU 负载生效）；实测帧率低于目标 85% 时，才在 RTG 活跃的 cluster 上额外抬 cpufreq 地板（`floor_pct`）。
+- **WALT / RTG 联动**：内核在渲染进程里挑 WALT demand 最高的 3 个线程挂入关联线程组（每秒重选），并按 `boost_pct` 接管 `hispeed_freq` / `rtg_boost_freq`。
 - **热重载**：修改 `/data/adb/` 下的配置后无需重启，守护进程按文件修改时间自动重新套用。
 - **WebUI**：模块状态、每应用配置、全局选项、日志和运行环境自检。
 
@@ -99,19 +100,19 @@ adb push webroot/ /data/adb/modules/fps_boost_ctl/
 | `*` | 全局默认行，为未显式列出的应用提供参数 |
 | `!包名` | 黑名单。命中的应用完全不被接管，适合跑分和敏感应用 |
 | `target_fps` | 目标帧率 1–300；也可写档位列表，如 `60,90,120` 或 `60/90/120` |
-| `margin_fps` | 允许的掉帧裕量 0–120，低于 `target - margin` 才提频 |
-| `boost_pct` | 提频强度 5–100，表示把最低频抬到该 cluster 最高频的百分比；写 `-` 表示沿用模式或全局值 |
-| `hold_ms` | 掉帧后至少保持提频的时长，10–10000 ms；写 `-` 表示沿用模式或全局值 |
+| `margin_fps` | 允许的掉帧裕量 0–120，低于 `target - margin` 才提频。内核按帧间隔 EMA 判断，建议不小于 3 |
+| `boost_pct` | 提频强度 5–100：WALT governor 的提频目标（`hispeed` / `rtg_boost`）占该 cluster 最高频的百分比。它不直接抬最低频，地板强度见 `floor_pct`；写 `-` 表示沿用模式或全局值 |
+| `hold_ms` | 不再掉帧后继续保持提频的时长，10–10000 ms；写 `-` 表示沿用模式或全局值 |
 | `rtg_id` | WALT 关联线程组 id，0 表示关闭，1–19 可用；写 `-` 或缺省表示沿用全局值 |
 
 示例：
 
 ```text
-# 默认：60fps，允许掉 1 帧，提频强度和保持时间用模式预设，RTG 1
-* 60 1 - - 1
+# 默认：60fps，允许掉 3 帧，提频强度和保持时间用模式预设，RTG 1
+* 60 3 - - 1
 
 # 原神：按实测帧率在 60 / 90 / 120 三档中匹配
-com.miHoYo.Yuanshen 60,90,120 1 - - 1
+com.miHoYo.Yuanshen 60,90,120 3 - - 1
 
 # 王者荣耀：不允许掉帧，直接 100% 提频，保持 500ms，不挂 RTG
 com.tencent.tmgp.sgame 60 0 100 500 0
@@ -133,9 +134,10 @@ com.tencent.tmgp.sgame 60 0 100 500 0
 | `governor` | `walt` | 固定各 policy 的 cpufreq governor；`keep` = 不干预，保持系统或内核当前的 governor |
 | `rtg_id` | `1` | WALT 关联线程组 id，0 表示关闭，1–19 可用 |
 | `rtg_mode` | `2` | `0` = 关闭；`1` = 仅提频时挂组；`2` = 跟踪到渲染进程就挂组 |
-| `rtg_pid_auto` | `1` | 内核没有跟踪到渲染 pid 时，用前台包名反查主进程 pid 并写入 `rtg_pid` |
-| `rtg_pid` | `0` | 手动指定渲染进程 pid；非 0 时优先于 `rtg_pid_auto` |
-| `floor_en` | `1` | 是否抬高 cpufreq 最低频；设为 `0` 时只依赖 WALT governor |
+| `rtg_pid_auto` | `1` | 内核没有跟踪到渲染 pid 时，用前台包名反查进程，在其中找渲染线程（`UnityGfxDeviceW` / `RHIThread` / `GameThread` / `UnityMain` / `RenderThread`）的 tid 写入 `rtg_pid`；找不到才用主线程 |
+| `rtg_pid` | `0` | 手动指定挂组的**线程 tid**；非 0 时优先于 `rtg_pid_auto`。内核只把这一个线程挂进组，不再自动挑线程，所以应填渲染线程 tid（`ps -T -p <pid>` 查看）；`0` 时内核自己挑 demand 最高的 3 个线程 |
+| `floor_en` | `1` | 是否允许抬 cpufreq 地板。地板只在实测帧率低于目标 85% 时、且只在 RTG 活跃的 cluster 上启用；设为 `0` 时只依赖 WALT governor |
+| `floor_pct` | 按模式 | 地板强度 5–100，即该 cluster 最高频的百分比。不写时由模式决定（省电 60 / 均衡 80 / 性能 90 / 极速 100），写了会压过模式 |
 | `graded` | `1` | 分级提频：按低于目标的程度把 `boost_pct` 线性放大到 100% |
 | `ged_target` | `1` | 采用 GED 上报的目标帧率进行换算 |
 | `sample_ms` | `200` | 内核控制环周期（ms） |
@@ -154,12 +156,12 @@ com.tencent.tmgp.sgame 60 0 100 500 0
 
 文件内容只有一行：`powersave`、`balance`、`performance` 或 `fast`。
 
-| 模式 | `boost_pct` | `hold_ms` | `graded` | `rtg_mode` |
-|---|---:|---:|---:|---:|
-| `powersave` | 45 | 150 | 0 | 1 |
-| `balance` | 60 | 250 | 1 | 2 |
-| `performance` | 80 | 400 | 1 | 2 |
-| `fast` | 100 | 600 | 1 | 2 |
+| 模式 | `boost_pct` | `floor_pct` | `hold_ms` | `graded` | `rtg_mode` |
+|---|---:|---:|---:|---:|---:|
+| `powersave` | 45 | 60 | 150 | 0 | 1 |
+| `balance` | 60 | 80 | 250 | 1 | 2 |
+| `performance` | 80 | 90 | 400 | 1 | 2 |
+| `fast` | 100 | 100 | 600 | 1 | 2 |
 
 模式为 `profile` 中写 `-` 的字段提供默认值，也会用于没有被任何 profile 行命中的场景。也可以直接在 WebUI 中切换模式。
 
@@ -176,7 +178,7 @@ com.tencent.tmgp.sgame 60 0 100 500 0
 每 5 秒：
   校验 governor、rtg_boost_freq 和 walt_* tunables 没有被其他组件改走
 每轮：
-  在 GED 没有上报渲染 pid 时，按包名反查主进程 pid，补写 rtg_pid
+  在 GED 没有上报渲染 pid 时，按包名反查进程里的渲染线程 tid，补写 rtg_pid
 ```
 
 调试时可以只跑一轮并打印识别结果、命中的 profile、套用后的节点值和内核状态：
@@ -190,11 +192,13 @@ su -c "sh /data/adb/modules/fps_boost_ctl/bin/fps_boost_d.sh --once"
 | 节点 | 作用 |
 |---|---|
 | `enable` / `target_fps` / `target_fps_list` / `margin_fps` / `boost_pct` / `hold_ms` | 基本提频参数 |
-| `rtg_id` / `rtg_mode` / `floor_en` / `graded` / `ged_target` / `sample_ms` | 行为开关 |
-| `rtg_pid` | 显式指定参与 RTG 的渲染进程 pid；`0` 表示使用 GED 上报值。用于 GED 静默、只有 DRM present 帧源的场景 |
-| `status` | 实时状态：`eff_target`、`cur_pct`、`capped_event`、`foreign_evt`、`rtg_pid`、每 cluster 的 `min/max/user_min/floor/base`，以及 WALT 耦合信息 |
+| `rtg_id` / `rtg_mode` / `floor_en` / `floor_pct` / `graded` / `ged_target` / `sample_ms` | 行为开关；`floor_pct` 需要较新内核，旧内核没有该节点时守护进程会跳过 |
+| `rtg_pid` | 显式指定挂组的线程 tid；`0` 表示使用 GED 上报的进程（内核自挑线程）。用于 GED 静默、只有 DRM present 帧源的场景 |
+| `status` | 实时状态：`eff_target`、`cur_pct`、`floor_pct`、`capped_event`、`foreign_evt`、`rtg_pid`、每 cluster 的 `min/max/user_min/floor/base`，以及 WALT 耦合信息 |
 
-`status` 中的 `min` 是各 cluster 实际生效的最低频；如果 `min != user_min`，说明写入被热控或平台策略拒绝，模块会通过 `capped_event` / `foreign_evt` 记录。
+`status` 中的 `min` 是各 cluster 实际生效的最低频；如果 `min != user_min`，说明写入被热控或平台策略拒绝，模块会通过 `capped_event` / `foreign_evt` 记录。`floor=0` 表示该 cluster 当前没有被抬地板，这在轻度掉帧时是正常的。
+
+帧源：内核以 GED 上报的 queueBuffer 间隔为主，只统计正在跟踪的渲染进程；GED 静默时才用显示层（DRM present）兜底。
 
 ## WALT 与 RTG 联动
 
@@ -209,14 +213,14 @@ su -c "sh /data/adb/modules/fps_boost_ctl/bin/fps_boost_d.sh --once"
 几点说明：
 
 - 提频目标向下取整，`floor` 向上取整，分别保证“不超过百分比”和“不低于百分比”；地板从 1200 变成 1280 只是数值更接近实际频点，硬件行为不变。
-- 早判（`sched_walt_early_det`）由内核在 `enable=1` 期间停用，避免与提频重复抬频；关闭模块或卸载时由内核还原。
+- 早判（`sched_walt_early_det`）只在 `boosting=1` 期间由内核停用，避免与提频重复抬频；空闲时还给 governor，滑动和冷启动仍能用早判。
 - 相关状态可以在 `/proc/fps_boost/status` 的 `walt_boost`、`waltpolicyN`、`early_det`、`early_hits` 中查看，也可在 WebUI 的「主界面 → WALT 调度器」中展开。
 - 想让内核完全接管频率：把 RTG 目标 / WALT hispeed 留空，或设置 `walt_auto_boost 0` 关闭自动顶频。
 
 两种典型用法：
 
 - **只信 WALT**：`floor_en 0` + `rtg_mode 2` + 设置合适的 `rtg_boost_freq`；
-- **只信硬地板**：`rtg_mode 0` + `floor_en 1`。
+- **地板更积极**：提高 `floor_pct`。注意地板仍只在严重掉帧时、在 RTG 活跃的 cluster 上启用；`rtg_mode 0` 时没有 cluster 处于 RTG 活跃状态，地板也就不会生效。
 
 ## WebUI
 

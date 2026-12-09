@@ -68,7 +68,7 @@
 
     <div class="card" id="home-status-card">
       <div class="card-head">
-        <div><h3>运行状态</h3><div class="cap">显示层帧源 · GED 可选 · 掉帧自动提频</div></div>
+        <div><h3>运行状态</h3><div class="cap">GED 帧源 · 显示层兜底 · 掉帧自动提频</div></div>
         <button class="btn text small" id="btnRefresh">刷新</button>
       </div>
       <div class="card-body">
@@ -82,7 +82,7 @@
             <div class="v"><b id="kFps">-</b><span class="u">fps</span></div>
           </div>
           <div class="item">
-            <div class="im"><div class="t">提频状态</div><div class="s">掉帧时抬最低频 / 挂 RTG</div></div>
+            <div class="im"><div class="t">提频状态</div><div class="s">掉帧时提 WALT 目标 · 严重掉帧再抬地板</div></div>
             <div class="v" id="kBoost">-</div>
           </div>
           <div class="item">
@@ -146,7 +146,7 @@
     </div>
 
     <div class="card" id="config-profiles-card">
-      <div class="card-head"><div><h3>每应用参数</h3><div class="cap">帧率 / 裕量 / 提频% / 保持ms / RTG 组 · 填 <b>-</b> 表示沿用模式<br>提频% 同时决定 cpufreq 地板与 WALT 提频目标（hispeed / rtg）</div></div></div>
+      <div class="card-head"><div><h3>每应用参数</h3><div class="cap">帧率 / 裕量 / 提频% / 保持ms / RTG 组 · 填 <b>-</b> 表示沿用模式<br>提频% = WALT 提频目标（hispeed / rtg）；cpufreq 地板是严重掉帧时的升级档，强度见全局选项「地板强度」</div></div></div>
       <div class="card-body">
         <div id="alist"></div>
         <div class="addbar">
@@ -174,7 +174,7 @@
       <div class="card-body">
         <div class="grid2">
           <div class="fld"><label>目标帧率（可 60,90,120）</label><input id="t_target" value="60"></div>
-          <div class="fld"><label>裕量 fps</label><input id="t_margin" value="1" inputmode="numeric"></div>
+          <div class="fld"><label>裕量 fps</label><input id="t_margin" value="3" inputmode="numeric"></div>
           <div class="fld"><label>提频 %</label><input id="t_pct" value="60" inputmode="numeric"></div>
           <div class="fld"><label>保持 ms</label><input id="t_hold" value="250" inputmode="numeric"></div>
           <div class="fld"><label>RTG id（组）</label>
@@ -209,12 +209,13 @@
               <svg class="chev" viewBox="0 0 24 24"><path d="M7 10l5 5 5-5"/></svg>
             </div>
           </div>
-          <div class="fld"><label>抬最低频</label>
+          <div class="fld"><label>严重掉帧抬地板</label>
             <div class="sel-wrap">
               <select id="o_floor"><option value="1">开启</option><option value="0">关闭</option></select>
               <svg class="chev" viewBox="0 0 24 24"><path d="M7 10l5 5 5-5"/></svg>
             </div>
           </div>
+          <div class="fld"><label>地板强度 %</label><input id="o_floorpct" placeholder="空=按模式（均衡 80）" inputmode="numeric"></div>
           <div class="fld"><label>分级提频</label>
             <div class="sel-wrap">
               <select id="o_graded"><option value="1">开启</option><option value="0">关闭</option></select>

@@ -175,6 +175,19 @@
     return "渲染进程 " + (heroPidName || ("pid " + pid));
   }
 
+  /* 每 cluster 的本模块地板（policyN 行的 floor=）。内核里地板是严重掉帧
+     （< 目标 85%）且 RTG 活跃的 cluster 才启用的升级档，0 = 该 cluster 没抬。
+     旧内核的 policy 行没有 floor= 时返回空串 */
+  function floorLine(o) {
+    var k, m, parts = [];
+    for (k in o) {
+      if (!/^policy\d+$/.test(k)) continue;
+      m = /floor=(\d+)/.exec(o[k]);
+      if (m) parts.push(k.replace("policy", "p") + "=" + (m[1] === "0" ? "-" : m[1]));
+    }
+    return parts.length ? "\nfloor " + parts.join(" ") + "（- = 未抬；仅严重掉帧时启用）" : "";
+  }
+
   function renderStatus(o) {
     var on = o.enable === "1", b = o.boosting === "1";
     $("swEnable").checked = on;
@@ -211,7 +224,9 @@
       " · all " + (o.all_samples || 0) + " · ema_fps " + (o.ema_fps || 0) + "\n" +
       "capped " + (o.capped_event || 0) + " · foreign " + (o.foreign_evt || 0) + "\n" +
       "rtg_mode " + (o.rtg_mode || "-") + " · floor_en " + (o.floor_en || "-") +
-      " · graded " + (o.graded || "-") + " · ged_target " + (o.ged_target_en || "-");
+      (o.floor_pct !== undefined ? " · floor_pct " + o.floor_pct + "%" : "") +
+      " · graded " + (o.graded || "-") + " · ged_target " + (o.ged_target_en || "-") +
+      floorLine(o);
 
     setIfIdle("t_target", tgt);
     setIfIdle("t_margin", o.margin_fps);
@@ -294,7 +309,7 @@
   /* ------------------------------------------------------- 快速参数 / 开关 */
   function applyQuick() {
     var t = clean($("t_target").value, "0-9,/") || "60";
-    var m = clean($("t_margin").value, "0-9") || "1";
+    var m = clean($("t_margin").value, "0-9") || "3";
     var p = clean($("t_pct").value, "0-9") || "60";
     var h = clean($("t_hold").value, "0-9") || "250";
     var g = clean($("t_rtg").value, "0-9") || "1";
@@ -335,7 +350,7 @@
     for (i = 0; i < bs.length; i++)
       bs[i].setAttribute("aria-pressed", bs[i].getAttribute("data-mode") === m ? "true" : "false");
     var cap = $("modeCap");
-    if (cap) cap.textContent = "当前模式：" + m + "（boost_pct / hold_ms / graded / rtg_mode）";
+    if (cap) cap.textContent = "当前模式：" + m + "（boost_pct / floor_pct / hold_ms / graded / rtg_mode）";
   }
   function loadMode() {
     return KSU.exec("cat " + MODE_FILE + " 2>/dev/null").then(function (r) {
@@ -358,7 +373,7 @@
   /* ---------------------------------------------------------- 全局选项 */
   var OPT_IDS = {
     governor: "o_gov", only_listed: "o_only", rtg_mode: "o_rtgmode",
-    rtg_id: "o_rtgid", floor_en: "o_floor", graded: "o_graded",
+    rtg_id: "o_rtgid", floor_en: "o_floor", floor_pct: "o_floorpct", graded: "o_graded",
     ged_target: "o_gedtgt", sample_ms: "o_sample",
     rtg_pid_auto: "o_rtgpid_auto", rtg_pid: "o_rtgpid",
     walt_auto_boost: "o_wauto", walt_pl: "o_wpl",
@@ -400,6 +415,9 @@
     if (rf) body += "rtg_boost_freq " + rf + "\n";
     var whf = clean($("o_whf").value, "0-9a-zA-Z");
     if (whf) body += "walt_hispeed_freq " + whf + "\n";
+    /* 空 = 不写，交给模式决定（省电 60 / 均衡 80 / 性能 90 / 极速 100） */
+    var fp = clean($("o_floorpct").value, "0-9");
+    if (fp) body += "floor_pct " + Math.min(100, Math.max(5, parseInt(fp, 10))) + "\n";
     var whl = clean($("o_whl").value, "0-9");
     if (whl) body += "walt_hispeed_load " + whl + "\n";
     var wb = clean($("o_wboost").value, "-0-9");
@@ -424,7 +442,9 @@
       "else echo '   （无 status 节点）'; fi; " +
       "echo '   hispeed_pct/rtg_pct = 0 -> 内核每簇默认；非 0 -> 提频期间按 boost_pct 接管'; " +
       "echo '   手填 hispeed_freq / rtg_boost_freq 会压过这两者（= 关掉内核自动值）'; " +
-      "echo '   early_det = 0 且 enable = 1 -> 早判由本模块接管（避免同一负载被抬两次）'; " +
+      "echo '   early_det = 0 且 boosting = 1 -> 提频期间早判由本模块接管；空闲时还给 governor'; " +
+      "grep -E '^(floor_en|floor_pct|policy[0-9])' " + PROC + "/status 2>/dev/null | sed 's/^/   /'; " +
+      "echo '   policyN floor=0 -> 该 cluster 没抬地板（地板只在 fps < 目标 85% 且 RTG 活跃时启用）'; " +
       "echo; " +
       "for d in /sys/devices/system/cpu/cpufreq/policy*; do " +
       "echo \"== $(basename $d)  gov=$(cat $d/scaling_governor 2>/dev/null)\"; " +
@@ -452,12 +472,12 @@
           var excl = a[0].charAt(0) === "!";
           profiles.push({
             pkg: excl ? a[0].slice(1) : a[0], excl: excl,
-            t: fval(a[1], "60"), m: fval(a[2], "1"),
+            t: fval(a[1], "60"), m: fval(a[2], "3"),
             p: fval(a[3], "-"), h: fval(a[4], "-"), r: fval(a[5], "-")
           });
         }
       }
-      if (!profiles.length) profiles.push({ pkg: "*", t: "60", m: "1", p: "-", h: "-", r: "-" });
+      if (!profiles.length) profiles.push({ pkg: "*", t: "60", m: "3", p: "-", h: "-", r: "-" });
       refreshProfileNames();
     });
   }
@@ -582,7 +602,7 @@
       return;
     }
     var g = profiles.filter(function (x) { return x.pkg === "*" && !x.excl; })[0] ||
-      { t: "60", m: "1", p: "-", h: "-", r: "-" };
+      { t: "60", m: "3", p: "-", h: "-", r: "-" };
     profiles.push(excl ? { pkg: pkg, excl: true, t: "-", m: "-", p: "-", h: "-", r: "-" }
                        : { pkg: pkg, t: g.t, m: g.m, p: "-", h: "-", r: "-" });
     refreshProfileNames(); renderAppPick($("inSearch") ? $("inSearch").value : "");

@@ -18,7 +18,7 @@ fb_boot() {
 
     # 首次运行：从模块默认配置复制到 /data/adb
     if [ ! -f "$FB_CONF" ]; then
-        cp -f "$MODDIR/conf/profiles.conf" "$FB_CONF" 2>/dev/null || printf '* 60 1 - - 1\n' > "$FB_CONF"
+        cp -f "$MODDIR/conf/profiles.conf" "$FB_CONF" 2>/dev/null || printf '* 60 3 - - 1\n' > "$FB_CONF"
         chmod 644 "$FB_CONF"
     fi
     if [ ! -f "$FB_OPTS" ]; then
@@ -86,7 +86,7 @@ case "$1" in
         echo "mode     : ${FB_CUR_MODE:-?}  governor=${FB_GOV_WANT:-未设置}  rtgb=${FB_RTGB_WANT:-未设置}  only_listed=${FB_ONLY_LISTED:-0}"
         fb_sync_rtg_pid
         echo "--- 套用后的节点 ---"
-        for n in enable target_fps target_fps_list margin_fps boost_pct hold_ms rtg_id rtg_mode rtg_pid floor_en graded ged_target; do
+        for n in enable target_fps target_fps_list margin_fps boost_pct hold_ms rtg_id rtg_mode rtg_pid floor_en floor_pct graded ged_target; do
             printf "  %-16s %s\n" "$n" "$(fb_knob $n)"
         done
         echo "--- WALT governor tunables ---"
@@ -102,8 +102,9 @@ case "$1" in
                 "$(cat "$d/walt/boost" 2>/dev/null)"
         done
         echo "--- 提频耦合（WALT ⇄ fps_boost）---"
-        grep -E '^(boost_pct|cur_pct|boosting|walt_boost|waltpolicy|early_det|early_hits)' "$FB_PROC/status" 2>/dev/null | sed 's/^/  /'
+        grep -E '^(boost_pct|cur_pct|floor_en|floor_pct|boosting|policy[0-9]|walt_boost|waltpolicy|early_det|early_hits)' "$FB_PROC/status" 2>/dev/null | sed 's/^/  /'
         echo "  （hispeed_pct/rtg_pct=0 -> 内核每簇默认；非 0 -> 提频期间按 boost_pct 接管；手填 tunable 优先）"
+        echo "  （policyN floor=0 -> 该 cluster 没抬地板；地板只在 fps < 目标 85% 且 RTG 活跃的 cluster 上启用）"
         echo "--- /proc/fps_boost/status ---"
         cat "$FB_PROC/status" 2>/dev/null | head -n 60
         exit 0

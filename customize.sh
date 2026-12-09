@@ -7,8 +7,10 @@ SKIPUNZIP=0
 if command -v ui_print >/dev/null 2>&1; then
     ui_print "- fps_boost_ctl：内核态帧感知提频控制"
     ui_print "  需要内核含 CONFIG_MTK_FPS_BOOST=y（即存在 /proc/fps_boost）"
-    ui_print "  新内核特性：/proc/fps_boost/rtg_pid（GED 不上报时的渲染 pid 兜底）"
+    ui_print "  新内核特性：/proc/fps_boost/floor_pct（严重掉帧时的地板强度）"
+    ui_print "              /proc/fps_boost/rtg_pid（GED 不上报时的渲染线程 tid 兜底）"
     ui_print "              WALT governor tunables  /sys/.../policyN/walt/*"
+    [ -e /proc/fps_boost/floor_pct ] || ui_print "  ! 当前内核没有 floor_pct：地板强度设置会被忽略，建议更新内核"
     ui_print "  配置：/data/adb/fps_boost_ctl.conf（每应用）"
     ui_print "        /data/adb/fps_boost_ctl.opts（全局键，含 walt_* tunables）"
     ui_print "        /data/adb/fps_boost_ctl.mode（省电/均衡/性能/极速）"
