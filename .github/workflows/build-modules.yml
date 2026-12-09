@@ -1,0 +1,90 @@
+name: Build userspace modules
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - master
+    paths:
+      - ".github/workflows/build-modules.yml"
+      - "README.md"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build flashable modules
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout fps_boost_ctl
+        uses: actions/checkout@v4
+        with:
+          ref: fps_boost_ctl
+          path: src/fps_boost_ctl
+          persist-credentials: false
+
+      - name: Checkout mali_r38p1
+        uses: actions/checkout@v4
+        with:
+          ref: mali_r38p1
+          path: src/mali_r38p1
+          persist-credentials: false
+
+      - name: Build fps_boost_ctl
+        working-directory: src/fps_boost_ctl
+        run: |
+          set -euo pipefail
+          mkdir -p "$GITHUB_WORKSPACE/artifacts/fps_boost_ctl"
+          ./pack.sh -o "$GITHUB_WORKSPACE/artifacts/fps_boost_ctl"
+          cd "$GITHUB_WORKSPACE/artifacts/fps_boost_ctl"
+          sha256sum ./*.zip > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Build mali_r38p1 variants
+        working-directory: src/mali_r38p1
+        run: |
+          set -euo pipefail
+          mkdir -p "$GITHUB_WORKSPACE/artifacts/mali_r38p1"
+          ./build.sh gles
+          ./build.sh vulkan
+          cp out/*.zip "$GITHUB_WORKSPACE/artifacts/mali_r38p1/"
+          cd "$GITHUB_WORKSPACE/artifacts/mali_r38p1"
+          sha256sum ./*.zip > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Upload fps_boost_ctl
+        uses: actions/upload-artifact@v4
+        with:
+          name: fps_boost_ctl
+          path: artifacts/fps_boost_ctl/
+          if-no-files-found: error
+          retention-days: 30
+          overwrite: true
+
+      - name: Upload mali_r38p1
+        uses: actions/upload-artifact@v4
+        with:
+          name: mali_r38p1
+          path: artifacts/mali_r38p1/
+          if-no-files-found: error
+          retention-days: 30
+          overwrite: true
+
+      - name: Add build summary
+        run: |
+          set -euo pipefail
+          {
+            echo "## 构建产物"
+            echo
+            find artifacts -type f \( -name '*.zip' -o -name 'SHA256SUMS.txt' \) -print | sort | while read -r f; do
+              echo "- \`$f\`"
+            done
+            echo
+            echo "### 校验和"
+            echo '```'
+            cat artifacts/fps_boost_ctl/SHA256SUMS.txt
+            cat artifacts/mali_r38p1/SHA256SUMS.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
